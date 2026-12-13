@@ -209,6 +209,18 @@ sock_to_daemon :: proc() {
 	}
 }
 
+// Level-triggered poll returns immediately on POLLHUP/POLLERR. Sleeping
+// keeps a split or unfocused pane from pinning a core without dropping
+// the session. EOF (read 0) is the slave closing.
+TTY_IO_BACKOFF_NS :: 50_000_000
+
+tty_backoff :: proc() {
+	ts := posix.timespec {
+		tv_nsec = TTY_IO_BACKOFF_NS,
+	}
+	posix.nanosleep(&ts, nil)
+}
+
 tty_to_sock :: proc() {
 	buf: [4096]u8
 	filtered: [4096 + INPUT_HOLD_MAX]u8
@@ -229,6 +241,7 @@ tty_to_sock :: proc() {
 			if io_stop {
 				break
 			}
+			tty_backoff()
 			continue
 		}
 		if pr == 0 {
@@ -243,8 +256,13 @@ tty_to_sock :: proc() {
 		if n > 1 && pfd[1].revents & {.IN, .HUP, .ERR, .NVAL} != {} {
 			break
 		}
+		did_read := false
+		nread := 0
+		read_err: posix.Errno
 		if .IN in pfd[0].revents {
+			did_read = true
 			r := posix.read(tty_in, &buf[0], c.size_t(len(buf)))
+			nread = int(r)
 			if r > 0 {
 				diag_add(&diag_tty_read, u64(r))
 				fn := parser_feed(&in_parser, buf[:r], filtered[:])
@@ -258,7 +276,17 @@ tty_to_sock :: proc() {
 					diag_add(&diag_parser_release, u64(fn))
 					queue_input(FRAME_DATA, filtered[:fn])
 				}
+			} else if r < 0 {
+				read_err = posix.errno()
 			}
+		}
+		action := tty_read_action(pfd[0].revents, nread, read_err, did_read)
+		if action == .Backoff {
+			tty_backoff()
+		} else if action == .Stop {
+			io_stop = true
+			wake_writer()
+			return
 		}
 	}
 }
@@ -995,8 +1023,14 @@ main :: proc() {
 				break
 			}
 		}
-		if !buf_flush_tty(tty_fd, &tty_out) {
+		flush := buf_flush_tty(tty_fd, &tty_out)
+		if flush == .Fatal {
 			break
+		}
+		// EIO is not a full buffer. POLLOUT stays set, so waiting on it
+		// wakes immediately and this loop pegs a core.
+		if flush == .Backoff {
+			tty_backoff()
 		}
 		if !take_frames(&sock_in, &tty_out, &exit_code, &done) {
 			break
@@ -1011,7 +1045,8 @@ main :: proc() {
 		pfd[0].fd = sock
 		pfd[0].events = {.IN}
 		pfd[1].fd = -1
-		if buf_len(&tty_out) > 0 {
+		want_out := flush == .Ready && buf_len(&tty_out) > 0
+		if want_out {
 			pfd[1].fd = tty_fd
 			pfd[1].events = {.OUT}
 			np = 2
@@ -1054,9 +1089,13 @@ main :: proc() {
 			}
 		}
 		// Only the daemon socket ending the session. TTY HUP/ERR on split
-		// or unfocus must not kill key delivery.
+		// or unfocus must not kill key delivery. A wake that is not
+		// POLLOUT is also not progress: sleep instead of flushing again.
 		if pfd[0].revents & {.HUP, .ERR, .NVAL} != {} && .IN not_in pfd[0].revents {
 			break
+		}
+		if want_out && pr > 0 && !tty_is_writable(pfd[1].revents) {
+			tty_backoff()
 		}
 		if done {
 			take_frames(&sock_in, &tty_out, &exit_code, &done)

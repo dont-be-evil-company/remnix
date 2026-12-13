@@ -146,7 +146,9 @@ func Run(shellPath string) error {
 	defer func() { _ = ptmxW.Close() }()
 
 	go func() {
-		_, _ = io.Copy(ptmxW, in)
+		// io.Copy retries a (0, nil) read forever. A non-blocking tty does
+		// that and pins a core for the life of the proxy.
+		_, _ = io.Copy(ptmxW, eofOnEmpty{in})
 	}()
 
 	// Shadow VT parse runs off the byte pump. Parsing a high-output TUI on
@@ -163,6 +165,9 @@ func Run(shellPath string) error {
 	buf := make([]byte, 8192)
 	for {
 		n, err := ptmx.Read(buf)
+		if n == 0 && err == nil {
+			break
+		}
 		if n > 0 {
 			chunk := buf[:n]
 			if _, werr := out.Write(chunk); werr != nil {
@@ -375,4 +380,16 @@ func serveSnapshots(scr *shadow) string {
 		}
 	}()
 	return path
+}
+
+// eofOnEmpty turns a (0, nil) read into EOF. io.Copy otherwise retries it
+// and busy-loops when the source is a non-blocking terminal.
+type eofOnEmpty struct{ r io.Reader }
+
+func (e eofOnEmpty) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if n == 0 && err == nil {
+		return 0, io.EOF
+	}
+	return n, err
 }

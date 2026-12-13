@@ -17,6 +17,46 @@ test_byte_buf_drain_no_shift_until_compact :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_tty_read_eof_stops :: proc(t: ^testing.T) {
+	testing.expect(t, tty_read_action({.IN}, 0, .NONE, true) == .Stop)
+}
+
+@(test)
+test_tty_read_hangup_backs_off :: proc(t: ^testing.T) {
+	testing.expect(t, tty_read_action({.HUP}, 0, .NONE, false) == .Backoff)
+	testing.expect(t, tty_read_action({.ERR}, 0, .NONE, false) == .Backoff)
+	testing.expect(t, tty_read_action({.NVAL}, 0, .NONE, false) == .Backoff)
+	testing.expect(t, tty_read_action({.IN, .HUP}, 3, .NONE, true) == .Continue)
+}
+
+@(test)
+test_tty_read_eio_and_eagain_back_off :: proc(t: ^testing.T) {
+	testing.expect(t, tty_read_action({.IN}, -1, .EIO, true) == .Backoff)
+	testing.expect(t, tty_read_action({.IN}, -1, .EAGAIN, true) == .Backoff)
+	testing.expect(t, tty_read_action({.IN}, -1, .EINTR, true) == .Continue)
+	testing.expect(t, tty_read_action({.IN}, 4, .NONE, true) == .Continue)
+}
+
+@(test)
+test_tty_write_eio_backs_off_eagain_waits :: proc(t: ^testing.T) {
+	testing.expect(t, tty_write_errno(.EAGAIN) == .Ready)
+	testing.expect(t, tty_write_errno(.EWOULDBLOCK) == .Ready)
+	testing.expect(t, tty_write_errno(.EIO) == .Backoff)
+	testing.expect(t, tty_write_errno(.EPIPE) == .Fatal)
+}
+
+@(test)
+test_tty_pollout_requires_out :: proc(t: ^testing.T) {
+	testing.expect(t, tty_is_writable({.OUT}))
+	testing.expect(t, tty_is_writable({.OUT, .ERR}))
+	testing.expect(t, tty_is_writable({.OUT, .HUP}))
+	testing.expect(t, !tty_is_writable({.ERR}))
+	testing.expect(t, !tty_is_writable({.HUP}))
+	testing.expect(t, !tty_is_writable({.NVAL}))
+	testing.expect(t, !tty_is_writable({}))
+}
+
+@(test)
 test_byte_buf_cap :: proc(t: ^testing.T) {
 	b: Byte_Buf
 	defer buf_destroy(&b)

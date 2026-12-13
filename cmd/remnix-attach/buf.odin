@@ -106,7 +106,67 @@ buf_flush :: proc(fd: posix.FD, b: ^Byte_Buf) -> bool {
 	return true
 }
 
-buf_flush_tty :: proc(fd: posix.FD, b: ^Byte_Buf) -> bool {
+// Ready: buffer drained, or the tty would block (poll POLLOUT).
+// Backoff: EIO. The fd is not full, so POLLOUT is already set and a
+// tight poll would spin. The caller sleeps and does not wait on POLLOUT.
+// Fatal: the session cannot continue writing.
+Tty_Write :: enum {
+	Ready,
+	Backoff,
+	Fatal,
+}
+
+tty_write_errno :: proc(err: posix.Errno) -> Tty_Write {
+	if err == .EAGAIN || err == .EWOULDBLOCK {
+		return .Ready
+	}
+	if err == .EIO {
+		return .Backoff
+	}
+	return .Fatal
+}
+
+// Hangup or error with no bytes is a kitty split / unfocus, not session
+// death: sleep and poll again. A zero-length read is EOF and ends the session.
+// EAGAIN and EIO must not fall through into another immediate poll.
+Tty_Read_Action :: enum {
+	Continue,
+	Backoff,
+	Stop,
+}
+
+tty_read_action :: proc(revents: posix.Poll_Event, n: int, err: posix.Errno, did_read: bool) -> Tty_Read_Action {
+	if !did_read {
+		if revents & {.HUP, .ERR, .NVAL} != {} {
+			return .Backoff
+		}
+		return .Continue
+	}
+	if n > 0 {
+		return .Continue
+	}
+	if n == 0 {
+		return .Stop
+	}
+	if err == .EINTR {
+		return .Continue
+	}
+	if err == .EAGAIN || err == .EWOULDBLOCK || err == .EIO {
+		return .Backoff
+	}
+	if revents & {.HUP, .ERR, .NVAL} != {} {
+		return .Backoff
+	}
+	return .Stop
+}
+
+// poll reports POLLERR and POLLHUP even when only POLLOUT was requested.
+// Those wakes are not writability.
+tty_is_writable :: proc(revents: posix.Poll_Event) -> bool {
+	return .OUT in revents
+}
+
+buf_flush_tty :: proc(fd: posix.FD, b: ^Byte_Buf) -> Tty_Write {
 	for buf_len(b) > 0 {
 		s := buf_slice(b)
 		w := posix.write(fd, raw_data(s), c.size_t(len(s)))
@@ -115,15 +175,12 @@ buf_flush_tty :: proc(fd: posix.FD, b: ^Byte_Buf) -> bool {
 			if err == .EINTR {
 				continue
 			}
-			if err == .EAGAIN || err == .EWOULDBLOCK || err == .EIO {
-				return true
-			}
-			return false
+			return tty_write_errno(err)
 		}
 		if w == 0 {
-			return true
+			return .Ready
 		}
 		buf_drain(b, int(w))
 	}
-	return true
+	return .Ready
 }

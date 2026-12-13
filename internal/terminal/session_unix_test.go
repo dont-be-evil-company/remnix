@@ -16,7 +16,70 @@ import (
 
 	"github.com/creack/pty"
 	"github.com/dont-be-evil-company/remnix/internal/ptyproxy"
+	"golang.org/x/sys/unix"
 )
+
+func TestPollWritableRequiresPOLLOUT(t *testing.T) {
+	if err := pollWritable(unix.POLLOUT); err != nil {
+		t.Fatal(err)
+	}
+	if err := pollWritable(unix.POLLOUT | unix.POLLERR); err != nil {
+		t.Fatal("POLLOUT with POLLERR is still writable")
+	}
+	if err := pollWritable(unix.POLLOUT | unix.POLLHUP); err != nil {
+		t.Fatal("POLLOUT with POLLHUP is still writable")
+	}
+	for _, rev := range []int16{unix.POLLERR, unix.POLLHUP, unix.POLLNVAL, unix.POLLIN} {
+		if err := pollWritable(rev); err == nil {
+			t.Fatalf("revents %d must not look writable", rev)
+		}
+	}
+}
+
+func TestWaitFDWritableRejectsHungupPipe(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	// Closing the write end makes poll on the read end return POLLHUP
+	// immediately, without POLLOUT. A negative fd is ignored by poll and
+	// would only time out.
+	w.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- waitFDWritable(int(r.Fd()), nil)
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("hung-up pipe must not look writable")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("waitFDWritable spun on a hung-up pipe")
+	}
+}
+
+func TestWaitFDWritablePipeIsWritable(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- waitFDWritable(int(w.Fd()), nil)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("writable pipe must not block")
+	}
+}
 
 func TestChildEnvKeepsClientTmux(t *testing.T) {
 	env := childEnv([]string{

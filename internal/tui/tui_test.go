@@ -9,6 +9,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/dont-be-evil-company/remnix/internal/config"
 	"github.com/dont-be-evil-company/remnix/internal/history"
@@ -161,6 +162,97 @@ func TestFormatDurationAndRelative(t *testing.T) {
 	}
 	if got := formatRelative(now, now); got != "now" {
 		t.Fatalf("now %q", got)
+	}
+}
+
+func TestMultilineCollapsedMarksLineCount(t *testing.T) {
+	m := New([]history.Entry{
+		{Command: "echo one\necho two\necho three", StartTS: time.Unix(1, 0)},
+		{Command: "ls", StartTS: time.Unix(2, 0)},
+	}, Options{})
+	plain := ansi.Strip(m.renderList(80, 10))
+	var marked string
+	for _, line := range strings.Split(plain, "\n") {
+		if strings.Contains(line, "↵3") {
+			marked = line
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "echo two" || (strings.HasPrefix(trimmed, "echo two") && !strings.Contains(line, "echo one")) {
+			t.Fatalf("collapsed multiline should stay one row:\n%s", plain)
+		}
+	}
+	if marked == "" || !strings.Contains(marked, "echo one") || !strings.Contains(marked, "echo two") {
+		t.Fatalf("marker should sit on the flattened row:\n%s", plain)
+	}
+}
+
+func TestMultilineSelectedExpands(t *testing.T) {
+	cmd := "echo one\necho two\necho three"
+	m := New([]history.Entry{{Command: cmd, StartTS: time.Unix(1, 0)}}, Options{})
+	plain := ansi.Strip(m.renderList(80, 10))
+	var body []string
+	for _, line := range strings.Split(plain, "\n") {
+		if strings.TrimSpace(line) != "" {
+			body = append(body, line)
+		}
+	}
+	if len(body) != 3 {
+		t.Fatalf("expanded lines=%d\n%s", len(body), plain)
+	}
+	if !strings.Contains(body[0], "echo one") || strings.Contains(body[0], "echo two") {
+		t.Fatalf("first line %q", body[0])
+	}
+	if !strings.Contains(body[1], "echo two") || !strings.Contains(body[2], "echo three") {
+		t.Fatalf("continuations %q %q", body[1], body[2])
+	}
+	if !strings.HasPrefix(body[1], " ") || !strings.HasPrefix(body[2], " ") {
+		t.Fatalf("continuations should be indented:\n%s", plain)
+	}
+	if strings.Contains(plain, "↵3") {
+		t.Fatalf("expanded row should not also show the collapsed marker:\n%s", plain)
+	}
+}
+
+func TestMultilineExpansionStaysInView(t *testing.T) {
+	cmd := strings.Repeat("echo line\n", 20) + "echo last"
+	entries := make([]history.Entry, 30)
+	for i := range entries {
+		entries[i] = history.Entry{Command: fmt.Sprintf("single %d", i), StartTS: time.Unix(int64(i+1), 0)}
+	}
+	entries[len(entries)-1].Command = cmd
+	m := New(entries, Options{})
+	got, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = got.(model)
+	v := m.View()
+	if h := lipgloss.Height(v.Content); h > 24 {
+		t.Fatalf("view height %d exceeds 24\n%s", h, v.Content)
+	}
+	plain := ansi.Strip(v.Content)
+	echoLines := 0
+	for _, line := range strings.Split(plain, "\n") {
+		if strings.Contains(line, "echo line") || strings.Contains(line, "echo last") {
+			echoLines++
+		}
+	}
+	if echoLines == 0 || echoLines > maxExpandLines {
+		t.Fatalf("showed %d command lines, cap %d\n%s", echoLines, maxExpandLines, plain)
+	}
+	if !strings.Contains(plain, "…") {
+		t.Fatalf("capped expansion should end with an ellipsis:\n%s", plain)
+	}
+	lines := strings.Split(v.Content, "\n")
+	if len(lines) == 0 || !strings.Contains(lines[len(lines)-1], "[ ALL ]") {
+		t.Fatalf("input should stay on the last line, got %q", lines[len(lines)-1])
+	}
+}
+
+func TestMultilineAcceptKeepsNewlines(t *testing.T) {
+	cmd := "echo one\necho two"
+	m := New([]history.Entry{{Command: cmd, StartTS: time.Unix(1, 0)}}, Options{})
+	got, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	gm := got.(model)
+	if sel, ok := gm.SelectedCommand(); !ok || sel != cmd {
+		t.Fatalf("accept %q ok=%v", sel, ok)
 	}
 }
 

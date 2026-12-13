@@ -81,8 +81,12 @@ func TestDaemonControlPing(t *testing.T) {
 	}
 	cancel()
 	select {
-	case <-errCh:
+	case err := <-errCh:
+		if err != nil {
+			t.Fatal(err)
+		}
 	case <-time.After(time.Second):
+		t.Fatal("serveControl did not stop")
 	}
 }
 

@@ -387,6 +387,8 @@ func (m model) renderInput() string {
 	return m.theme.Badge.Render(badge) + " " + m.input.View()
 }
 
+const maxExpandLines = 6
+
 func (m model) renderList(w, listH int) string {
 	if len(m.visible) == 0 {
 		pad := max(0, listH-1)
@@ -394,44 +396,162 @@ func (m model) renderList(w, listH int) string {
 	}
 	start, end := m.listWindow(listH)
 	now := time.Now()
-	var b strings.Builder
-	for i := 0; i < listH-(end-start); i++ {
-		b.WriteByte('\n')
-	}
+	blocks := make([]string, 0, end-start)
+	used := 0
 	for i := start; i < end; i++ {
-		line := clampLine(m.renderRow(m.visible[i], i == m.cursor, w, now), w)
-		if i == m.cursor {
-			line = m.theme.PaintSelect(line, w)
-		}
-		b.WriteString(line)
-		b.WriteByte('\n')
+		block := m.renderEntry(i, w, listH, now)
+		blocks = append(blocks, block)
+		used += strings.Count(block, "\n")
+	}
+	var b strings.Builder
+	if pad := listH - used; pad > 0 {
+		b.WriteString(strings.Repeat("\n", pad))
+	}
+	for _, block := range blocks {
+		b.WriteString(block)
 	}
 	return b.String()
 }
 
 func (m model) listWindow(listH int) (start, end int) {
 	n := len(m.visible)
-	if n == 0 {
+	if n == 0 || listH <= 0 {
 		return 0, 0
 	}
-	if listH >= n {
+	total := 0
+	for i := 0; i < n; i++ {
+		total += m.entrySlots(i, listH)
+	}
+	if total <= listH {
 		return 0, n
 	}
-	end = m.cursor + 1
-	start = end - listH
-	if start < 0 {
-		start = 0
-		end = listH
+	cursor := m.cursor
+	if cursor < 0 {
+		cursor = 0
 	}
-	if end > n {
-		end = n
-		start = n - listH
+	if cursor >= n {
+		cursor = n - 1
+	}
+	start = cursor
+	end = cursor + 1
+	used := m.entrySlots(cursor, listH)
+	for start > 0 {
+		next := m.entrySlots(start-1, listH)
+		if used+next > listH {
+			break
+		}
+		start--
+		used += next
+	}
+	if start == 0 {
+		for end < n {
+			next := m.entrySlots(end, listH)
+			if used+next > listH {
+				break
+			}
+			end++
+			used += next
+		}
 	}
 	return start, end
 }
 
+func (m model) entrySlots(i, listH int) int {
+	if i != m.cursor {
+		return 1
+	}
+	n := len(commandLines(m.visible[i].Command))
+	if n <= 1 {
+		return 1
+	}
+	return expandSlots(n, listH)
+}
+
+func expandSlots(lineCount, listH int) int {
+	n := lineCount
+	if n > maxExpandLines {
+		n = maxExpandLines
+	}
+	if n > listH {
+		n = listH
+	}
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
+func (m model) renderEntry(i, w, listH int, now time.Time) string {
+	e := m.visible[i]
+	lines := commandLines(e.Command)
+	if i == m.cursor && len(lines) > 1 {
+		return m.renderExpanded(e, lines, m.entrySlots(i, listH), w, now)
+	}
+	line := clampLine(m.renderRow(e, i == m.cursor, w, now), w)
+	if i == m.cursor {
+		line = m.theme.PaintSelect(line, w)
+	}
+	return line + "\n"
+}
+
+func (m model) renderExpanded(e history.Entry, lines []string, slots, w int, now time.Time) string {
+	prefix, remain, th := m.rowChrome(e, true, w, now)
+	indent := lipgloss.Width(prefix)
+	if indent > w {
+		indent = w
+	}
+	contW := w - indent
+	if contW < 1 {
+		contW = 1
+	}
+	show := slots
+	if show > len(lines) {
+		show = len(lines)
+	}
+	if show < 1 {
+		show = 1
+	}
+	more := show < len(lines)
+	var b strings.Builder
+	for i := 0; i < show; i++ {
+		width := remain
+		if i > 0 {
+			width = contW
+		}
+		text := fitCommandLine(th, lines[i], width, more && i == show-1)
+		var line string
+		if i == 0 {
+			line = prefix + text
+		} else {
+			line = strings.Repeat(" ", indent) + text
+		}
+		if lipgloss.Width(line) > w {
+			line = ansi.Truncate(line, w, "…")
+		}
+		b.WriteString(m.theme.PaintSelect(line, w))
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
 func (m model) renderRow(e history.Entry, selected bool, w int, now time.Time) string {
-	th := m.theme
+	prefix, remain, th := m.rowChrome(e, selected, w, now)
+	lines := commandLines(e.Command)
+	cmdText := strings.Join(lines, " ")
+	if len(lines) <= 1 {
+		return prefix + ansi.Truncate(HighlightCommandTheme(th, cmdText), remain, "...")
+	}
+	mark := th.Muted.Render(fmt.Sprintf(" ↵%d", len(lines)))
+	textW := remain - lipgloss.Width(mark)
+	if textW < 1 {
+		textW = 1
+	}
+	cmd := ansi.Truncate(HighlightCommandTheme(th, cmdText), textW, "...")
+	return prefix + cmd + mark
+}
+
+func (m model) rowChrome(e history.Entry, selected bool, w int, now time.Time) (prefix string, remain int, th Theme) {
+	th = m.theme
 	if selected {
 		th = th.ForSelect()
 	}
@@ -445,14 +565,47 @@ func (m model) renderRow(e history.Entry, selected bool, w int, now time.Time) s
 	}
 	dur := alignRight(durStyle.Render(formatDuration(e.DurationMs)), durCol)
 	rel := alignRight(th.Time.Render(formatRelative(e.StartTS, now)), relCol)
-	prefix := alignRight(marker, markCol) + " " + dur + "  " + rel + "  "
-	remain := w - lipgloss.Width(prefix)
+	prefix = alignRight(marker, markCol) + " " + dur + "  " + rel + "  "
+	remain = w - lipgloss.Width(prefix)
 	if remain < 8 {
 		remain = 8
 	}
-	cmdText := strings.ReplaceAll(strings.ReplaceAll(e.Command, "\r", ""), "\n", " ")
-	cmd := ansi.Truncate(HighlightCommandTheme(th, cmdText), remain, "...")
-	return prefix + cmd
+	return prefix, remain, th
+}
+
+func commandLines(cmd string) []string {
+	cmd = strings.ReplaceAll(cmd, "\r\n", "\n")
+	cmd = strings.ReplaceAll(cmd, "\r", "")
+	if !strings.Contains(cmd, "\n") {
+		return []string{cmd}
+	}
+	lines := strings.Split(cmd, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) == 0 {
+		return []string{""}
+	}
+	return lines
+}
+
+func fitCommandLine(th Theme, text string, width int, more bool) string {
+	if width < 1 {
+		width = 1
+	}
+	styled := HighlightCommandTheme(th, text)
+	if !more {
+		return ansi.Truncate(styled, width, "…")
+	}
+	if lipgloss.Width(styled) >= width {
+		return ansi.Truncate(styled, width, "…")
+	}
+	ellipsis := "…"
+	room := width - lipgloss.Width(ellipsis)
+	if room < 1 {
+		return ansi.Truncate(ellipsis, width, "")
+	}
+	return ansi.Truncate(styled, room, "") + ellipsis
 }
 
 const (

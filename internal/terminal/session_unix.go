@@ -223,6 +223,11 @@ func (s *Session) pumpOutput() {
 	var kbStrip keyboardModeStripper
 	for {
 		n, err := s.ptmx.Read(buf)
+		if n == 0 && err == nil {
+			// A non-blocking pty can report success with no bytes. Retrying
+			// that without sleeping pins a core for the life of the session.
+			return
+		}
 		if n > 0 {
 			chunk := buf[:n]
 			got := queries.feed(chunk)
@@ -529,6 +534,7 @@ func (s *Session) writeFullPTY(p []byte) error {
 }
 
 func writeFullFD(fd int, p []byte, closed <-chan struct{}) error {
+	spins := 0
 	for len(p) > 0 {
 		select {
 		case <-closed:
@@ -541,6 +547,7 @@ func writeFullFD(fd int, p []byte, closed <-chan struct{}) error {
 		}
 		n, err := unix.Write(fd, chunk)
 		if n > 0 {
+			spins = 0
 			if n < len(chunk) && ptyDiagEnabled() {
 				ptyDiag.ptyShortWrites.Add(1)
 			}
@@ -565,11 +572,44 @@ func writeFullFD(fd int, p []byte, closed <-chan struct{}) error {
 			if werr := waitFDWritable(fd, closed); werr != nil {
 				return werr
 			}
+			// poll can report the fd ready while write still returns
+			// EAGAIN (POLLERR counted as a wake). A second miss backs off
+			// so this loop cannot peg a core.
+			spins++
+			if spins > 1 {
+				if serr := sleepUnlessClosed(closed, 10*time.Millisecond); serr != nil {
+					return serr
+				}
+			}
 			continue
 		}
 		return err
 	}
 	return nil
+}
+
+// pollWritable accepts a poll result only when POLLOUT is set. POLLERR,
+// POLLHUP, and POLLNVAL wake poll without meaning the fd can take bytes.
+func pollWritable(revents int16) error {
+	if revents&unix.POLLOUT != 0 {
+		return nil
+	}
+	return io.ErrClosedPipe
+}
+
+func sleepUnlessClosed(closed <-chan struct{}, d time.Duration) error {
+	if closed == nil {
+		time.Sleep(d)
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-closed:
+		return net.ErrClosed
+	case <-t.C:
+		return nil
+	}
 }
 
 func waitFDWritable(fd int, closed <-chan struct{}) error {
@@ -588,7 +628,7 @@ func waitFDWritable(fd int, closed <-chan struct{}) error {
 			return err
 		}
 		if n > 0 {
-			return nil
+			return pollWritable(pfd[0].Revents)
 		}
 	}
 }
