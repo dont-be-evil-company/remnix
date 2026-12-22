@@ -260,6 +260,15 @@ func TestZshInlineSuggest(t *testing.T) {
 	if !strings.Contains(on, "redisplay|reset-prompt") {
 		t.Fatal("redraw hook must clear on redisplay/reset-prompt, not rebuild suggestions")
 	}
+	if !strings.Contains(on, "expand-or-complete|complete-word") || !strings.Contains(on, "remnix-native-complete") {
+		t.Fatal("redraw must skip native completion widgets so completer errors cannot smash ghost text")
+	}
+	if !strings.Contains(on, "bindkey $'\\t' remnix-native-complete") {
+		t.Fatal("suggest-on Tab must wrap native completion so the prompt can be restored")
+	}
+	if !strings.Contains(on, "[[ -n ${__remnix_in_comp:-} ]] && return") {
+		t.Fatal("ghost update must skip while completion capture is running")
+	}
 	if strings.Contains(on, "__remnix_suggest_orig[$WIDGET]") || strings.Contains(on, "__remnix_suggest_clear_then_orig") {
 		t.Fatal("accept-line wrapper must not look up orig via $WIDGET")
 	}
@@ -424,6 +433,12 @@ func TestZshSuggestCompletions(t *testing.T) {
 	}
 	if !strings.Contains(on, `-|--) break`) {
 		t.Fatal("compadd must treat lone - as end of options (bashcompinit)")
+	}
+	if !strings.Contains(on, `${__remnix_comp_lbuffer%"$__remnix_comp_prefix"}`) || !strings.Contains(on, `${__remnix_comp_rbuffer#"$__remnix_comp_suffix"}`) {
+		t.Fatal("capture must quote PREFIX/SUFFIX so a '[' in the typed word cannot throw bad pattern")
+	}
+	if strings.Contains(on, `${__remnix_comp_lbuffer%$__remnix_comp_prefix}`) {
+		t.Fatal("unquoted PREFIX strip treats '[' as a glob")
 	}
 	listAt := strings.Index(on, "__remnix_comp_list_fn()")
 	if listAt < 0 {
@@ -604,6 +619,15 @@ func TestZshOverlayMenuWhenProxy(t *testing.T) {
 	}
 	if strings.Contains(over, "bindkey $'\\t' remnix-suggest-complete") {
 		t.Fatal("proxy-on must not bind Tab to the POSTDISPLAY completer")
+	}
+	if !strings.Contains(over, "bindkey $'\\t' remnix-native-complete") || !strings.Contains(over, "bindkey -M viins $'\\t' remnix-native-complete") {
+		t.Fatal("proxy-on Tab must wrap native completion and restore the prompt")
+	}
+	if !strings.Contains(over, "zle expand-or-complete") || !strings.Contains(over, "zle redisplay") {
+		t.Fatal("native Tab wrapper must run expand-or-complete then redisplay")
+	}
+	if !strings.Contains(over, `${__remnix_comp_lbuffer%"$__remnix_comp_prefix"}`) {
+		t.Fatal("proxy-on capture must quote PREFIX so flatten brackets cannot throw bad pattern")
 	}
 	if !strings.Contains(over, "suggest --interactive") || !strings.Contains(over, "bindkey '^@'") {
 		t.Fatal("proxy-on must bind Ctrl+Space overlay menu")

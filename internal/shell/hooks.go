@@ -310,6 +310,7 @@ __remnix_suggest_clear() {
 __remnix_suggest_update() {
   emulate -L zsh
   (( __remnix_suggest_suppress )) && return
+  [[ -n ${__remnix_in_comp:-} ]] && return
   # POSTDISPLAY is appended after BUFFER, not the cursor. Matching on
   # LBUFFER makes the ghost overlap RBUFFER as soon as the cursor moves left.
   if [[ -z $BUFFER ]]; then
@@ -345,6 +346,13 @@ __remnix_suggest_redraw() {
     __remnix_suggest_clear
     return
   fi
+  # Native completion widgets, including our Tab wrapper. Completers can write
+  # diagnostics onto the ZLE line; painting ghost text here smashes the prompt.
+  case $WIDGET in
+    expand-or-complete|complete-word|complete-word-generic|menu-complete|reverse-menu-complete|expand-or-complete-prefix|menu-expand-or-complete|list-choices|__remnix_comp_list|remnix-native-complete)
+      return
+      ;;
+  esac
   # "zle redisplay" / "zle reset-prompt" set WIDGET to those names, not the
   # caller. Updating here rebuilds the multi-line menu and can recurse through
   # compsys (FUNCNEST) or leave the box in scrollback on accept-line.
@@ -356,6 +364,32 @@ __remnix_suggest_redraw() {
   esac
   __remnix_suggest_update
 }
+
+# Native Tab: keep expand-or-complete, but do not let ghost redraw paint over
+# completer diagnostics. Completions-on later rebinds Tab to the POSTDISPLAY
+# picker; that widget calls this for the expand-or-complete fallback.
+remnix-native-complete() {
+  emulate -L zsh
+  if (( ${+functions[__remnix_suggest_clear]} )); then
+    __remnix_suggest_clear
+  else
+    unset POSTDISPLAY
+    __remnix_suggest_highlight
+  fi
+  __remnix_in_comp=1
+  {
+    zle expand-or-complete
+  } always {
+    unset __remnix_in_comp
+  }
+  # Completer diagnostics can desync ZLE's cursor. Redisplay BUFFER, then
+  # rebuild ghost text: the redisplay hook clears POSTDISPLAY on purpose.
+  zle redisplay
+  __remnix_suggest_last=""
+  __remnix_suggest_update
+  zle -R
+}
+zle -N remnix-native-complete
 
 __remnix_suggest_bind_clear() {
   emulate -L zsh
@@ -430,9 +464,10 @@ __remnix_suggest_bind() {
         done
         ;;
       tab)
-        fb=expand-or-complete
+        fb=remnix-native-complete
         __remnix_suggest_fallback[$'\t']=$fb
         bindkey $'\t' remnix-suggest-accept
+        bindkey -M viins $'\t' remnix-suggest-accept
         ;;
       end)
         fb=end-of-line
@@ -462,6 +497,12 @@ __remnix_suggest_bind() {
 }
 
 __remnix_suggest_bind
+# Keep native completion on Tab unless accept claimed it. Completions-on later
+# rebinds Tab to the POSTDISPLAY picker.
+if [[ "$(bindkey $'\t')" != *remnix-suggest-accept* ]]; then
+  bindkey $'\t' remnix-native-complete
+  bindkey -M viins $'\t' remnix-native-complete
+fi
 __remnix_suggest_bind_clear
 
 if autoload -Uz add-zle-hook-widget 2>/dev/null; then
@@ -869,6 +910,7 @@ __remnix_suggest_completions() {
     fi
   } always {
     unset __remnix_in_comp
+    zle redisplay
   }
 }
 
@@ -899,7 +941,7 @@ __remnix_comp_applied_lines() {
     [[ -n $m ]] || continue
     insert="${__remnix_comp_inserts[i]:-$m}"
     if (( ${+__remnix_comp_lbuffer} )); then
-      line="${__remnix_comp_lbuffer%$__remnix_comp_prefix}${insert}${__remnix_comp_rbuffer#$__remnix_comp_suffix}"
+      line="${__remnix_comp_lbuffer%"$__remnix_comp_prefix"}${insert}${__remnix_comp_rbuffer#"$__remnix_comp_suffix"}"
     else
       line="$insert"
     fi
@@ -936,7 +978,7 @@ remnix-suggest-complete() {
   # menu. Tab stays the normal completer. libvterm turns the menu's truecolor
   # border into a teal box and Right cannot accept it.
   if [[ -n ${NVIM:-}${VIM:-} ]] || { [[ -n ${REMNIX_SESSION_ID:-} ]] && __remnix_proxy_tty_here; }; then
-    zle expand-or-complete
+    zle remnix-native-complete
     return
   fi
   if (( __remnix_suggest_idx > 0 )); then
@@ -949,7 +991,7 @@ remnix-suggest-complete() {
   fi
   __remnix_suggest_completions
   if (( ${#__remnix_comp_values} == 0 )); then
-    zle expand-or-complete
+    zle remnix-native-complete
     return
   fi
   __remnix_comp_cache_store
@@ -1268,7 +1310,7 @@ __remnix_suggest_rebuild() {
     [[ -n $m ]] || continue
     insert="${cinserts[i]:-$m}"
     if (( ${+__remnix_comp_lbuffer} )); then
-      applied="${__remnix_comp_lbuffer%$__remnix_comp_prefix}${insert}${__remnix_comp_rbuffer#$__remnix_comp_suffix}"
+      applied="${__remnix_comp_lbuffer%"$__remnix_comp_prefix"}${insert}${__remnix_comp_rbuffer#"$__remnix_comp_suffix"}"
     else
       applied="$insert"
     fi
@@ -1291,6 +1333,7 @@ __remnix_suggest_ghost_only() {
   __remnix_suggest_inner=0
   __remnix_suggest_view=0
   (( __remnix_suggest_suppress )) && return
+  [[ -n ${__remnix_in_comp:-} ]] && return
   if [[ -z $BUFFER ]]; then
     unset POSTDISPLAY __remnix_suggest_suffix __remnix_suggest_ghost
     __remnix_suggest_last=""
